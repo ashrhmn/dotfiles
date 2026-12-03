@@ -1,0 +1,4 @@
+interface:
+  display_name: "Host Files"
+  short_description: "Publish files at public URLs via the pCloud Public Folder"
+  default_prompt: "Use $host-files to upload these files and give me their public URLs."

@@ -71,8 +71,9 @@ bash-tools:
 					done; \
 				fi; \
 				if [ "$$skip_script" = "false" ]; then \
-					cp "$$script" $(BIN_DIR)/ && \
-					chmod +x $(BIN_DIR)/$$script_name && \
+					cp "$$script" "$(BIN_DIR)/.$$script_name.tmp" && \
+					chmod +x "$(BIN_DIR)/.$$script_name.tmp" && \
+					mv -f "$(BIN_DIR)/.$$script_name.tmp" "$(BIN_DIR)/$$script_name" && \
 					echo "  ✅ $$script_name"; \
 				fi; \
 			fi \

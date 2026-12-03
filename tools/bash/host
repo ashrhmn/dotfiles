@@ -1,0 +1,482 @@
+#!/usr/bin/env bash
+# host: publish files at public URLs from the pCloud Public Folder's random/<context>/ directory,
+# served at <context>.chain.bd. Run `host help` for usage.
+set -euo pipefail
+
+VERSION="1.2.0"
+PROG="host"
+REMOTE_ROOT="${HOST_FILES_REMOTE:-pcloud:Public Folder/random}"
+PUBLIC_DOMAIN="chain.bd"
+CONTEXT_RE='^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'
+NAME_RE='[^/]\.[A-Za-z0-9]{1,10}$'
+RCLONE_FLAGS=(--contimeout 30s --timeout 5m --low-level-retries 3)
+QUIET=0
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/host.XXXXXX")"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+usage() {
+	cat <<'EOF'
+host - publish files at public URLs
+
+Files live in the pCloud Public Folder under random/<context>/ and are served at
+https://<context>.chain.bd/<path>. Put index.html at the context root to serve it at /.
+Everything uploaded is public: never upload secrets, credentials, personal or customer data.
+
+Usage:
+  host up [options] <context> <file-or-dir>...   Upload, then print one URL per uploaded file
+  host ls [<context>]                             List contexts, or the URLs of a context's files
+  host url [-f FORMAT] <context> [<path>...]      Print URLs of hosted files without uploading
+  host rm [-y] <context> [<path>...]              Delete a whole context or some of its files
+  host pair [-H HEIGHT] <before> <after> <out.jpg>
+                                                  Combine a before/after pair into one image
+  host config                                     Show the public URL pattern and rclone remote
+  host help                                       Show this help
+  host --version                                  Show the version
+
+up options:
+  -a, --append       Add to a context that already has files (otherwise refused)
+  -n, --no-verify    Skip checking that every URL returns HTTP 200
+  -f, --format FMT   url (default), md (Markdown) or html (<img width=480> wrapped in a link)
+  -q, --quiet        No progress or status messages (URLs and errors still print)
+
+Contexts are 1–63 lowercase letters, digits or hyphens, starting and ending with a letter or digit.
+Use one per purpose, for example ledgeo-pr-1595. A directory becomes a subfolder; pass '.'
+(or dir/.) to upload a directory's contents into the context root. Hidden files and files
+without an extension inside directories are skipped (the proxy serves only name.ext).
+URLs go to stdout; progress and status messages go to stderr.
+
+Configuration:
+  HOST_FILES_REMOTE    rclone destination (default "pcloud:Public Folder/random")
+
+Exit status: 0 ok, 1 failure, 2 usage error, 4 context exists,
+5 a URL failed verification.
+EOF
+}
+
+die() {
+	local code="$1"
+	shift
+	printf '%s: %s\n' "$PROG" "$*" >&2
+	exit "$code"
+}
+
+usage_error() {
+	printf '%s: %s\n' "$PROG" "$*" >&2
+	printf "Run '%s help' for usage.\n" "$PROG" >&2
+	exit 2
+}
+
+need() {
+	command -v "$1" >/dev/null 2>&1 || die 1 "$1 is required but not installed"
+}
+
+check_context() {
+	local LC_ALL=C
+	[[ "$1" =~ $CONTEXT_RE ]] ||
+		usage_error "invalid context '$1': use 1–63 lowercase letters, digits or hyphens, starting and ending with a letter or digit"
+}
+
+check_rel_path() {
+	case "/$1/" in
+	*/../* | */./* | //*) usage_error "invalid path '$1'" ;;
+	esac
+}
+
+urlencode() {
+	local LC_ALL=C s="$1" out="" c hex i
+	for ((i = 0; i < ${#s}; i++)); do
+		c="${s:i:1}"
+		case "$c" in
+		[A-Za-z0-9._~/-]) out+="$c" ;;
+		*)
+			printf -v hex '%%%02X' "'$c"
+			out+="$hex"
+			;;
+		esac
+	done
+	printf '%s' "$out"
+}
+
+url_for() {
+	printf 'https://%s.%s/%s' "$1" "$PUBLIC_DOMAIN" "$(urlencode "$2")"
+}
+
+format_line() {
+	local format="$1" url="$2" rel="$3" name lower
+	name="$(basename "$rel")"
+	lower="$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')"
+	case "$format" in
+	url) printf '%s\n' "$url" ;;
+	md)
+		case "$lower" in
+		*.png | *.jpg | *.jpeg | *.gif | *.webp | *.avif | *.svg) printf '![%s](%s)\n' "$name" "$url" ;;
+		*) printf '[%s](%s)\n' "$name" "$url" ;;
+		esac
+		;;
+	html)
+		case "$lower" in
+		*.png | *.jpg | *.jpeg | *.gif | *.webp | *.avif | *.svg)
+			printf '<a href="%s"><img src="%s" width="480" alt="%s"></a>\n' "$url" "$url" "$name"
+			;;
+		*) printf '<a href="%s">%s</a>\n' "$url" "$name" ;;
+		esac
+		;;
+	esac
+}
+
+check_format() {
+	case "$1" in
+	url | md | html) ;;
+	*) usage_error "unknown format '$1' (use url, md or html)" ;;
+	esac
+}
+
+http_status() {
+	curl -s -o /dev/null -w '%{http_code}' --max-time 60 "$1" || true
+}
+
+note() {
+	[ "$QUIET" -eq 1 ] || printf '%s: %s\n' "$PROG" "$*" >&2
+}
+
+# True when progress can be drawn on the terminal.
+show_progress() {
+	[ "$QUIET" -eq 0 ] && [ -t 2 ]
+}
+
+# Checks URLs 8 at a time and writes "<code> <url>" lines to the given file, drawing a counter
+# on the terminal.
+check_urls() {
+	local out="$1" total n=0 line
+	shift
+	total=$#
+	: >"$out"
+	printf '%s\n' "$@" |
+		xargs -P 8 -I '{}' curl -s -o /dev/null --max-time 60 -w '%{http_code} {}\n' '{}' 2>/dev/null |
+		while IFS= read -r line; do
+			printf '%s\n' "$line" >>"$out"
+			n=$((n + 1))
+			if show_progress; then
+				printf '\r%s: checking URLs %d/%d' "$PROG" "$n" "$total" >&2
+			fi
+		done || true
+	if show_progress; then printf '\n' >&2; fi
+}
+
+# Prints the URL lines for the given relative paths and returns 5 when any fails verification.
+emit_urls() {
+	local context="$1" format="$2" verify="$3" status=0 rel url code urls=() failed=0
+	shift 3
+	[ $# -gt 0 ] || return 0
+	for rel in "$@"; do urls+=("$(url_for "$context" "$rel")"); done
+	local codes="$TMP_DIR/codes"
+	if [ "$verify" -eq 1 ]; then
+		check_urls "$codes" "${urls[@]}"
+	fi
+	local i=0
+	for rel in "$@"; do
+		url="${urls[$i]}"
+		i=$((i + 1))
+		if [ "$verify" -eq 1 ]; then
+			code="$(awk -v u="$url" '$2 == u { print $1; exit }' "$codes")"
+			if [ "$code" != "200" ]; then
+				sleep 2
+				code="$(http_status "$url")"
+			fi
+			if [ "$code" != "200" ]; then
+				printf 'FAILED(%s) %s\n' "${code:-none}" "$url" >&2
+				status=5
+				failed=$((failed + 1))
+				continue
+			fi
+		fi
+		format_line "$format" "$url" "$rel"
+	done
+	if [ "$verify" -eq 1 ]; then
+		if [ "$failed" -eq 0 ]; then
+			note "all $# URL(s) return 200"
+		else
+			note "$failed of $# URL(s) failed"
+		fi
+	fi
+	return "$status"
+}
+
+remote_files() {
+	rclone lsf -R --files-only "${RCLONE_FLAGS[@]}" "$REMOTE_ROOT/$1" 2>/dev/null
+}
+
+has_extension() {
+	printf '%s' "$1" | grep -Eq "$NAME_RE"
+}
+
+cmd_up() {
+	local append=0 verify=1 format="url"
+	while [ $# -gt 0 ]; do
+		case "$1" in
+		-a | --append) append=1 ;;
+		-n | --no-verify) verify=0 ;;
+		-q | --quiet) QUIET=1 ;;
+		-f | --format)
+			[ $# -ge 2 ] || usage_error "$1 needs a value"
+			format="$2"
+			shift
+			;;
+		--format=*) format="${1#*=}" ;;
+		-h | --help) usage; exit 0 ;;
+		--) shift; break ;;
+		-*) usage_error "unknown option '$1'" ;;
+		*) break ;;
+		esac
+		shift
+	done
+	[ $# -ge 2 ] || usage_error "up needs a context and at least one file or directory"
+	check_format "$format"
+	local context="$1"
+	shift
+	check_context "$context"
+	need rclone
+	need curl
+
+	# Collect the relative paths this run uploads. A directory goes into a subfolder named after
+	# it; '.' or '..' (or dir/.) uploads its contents into the context root instead.
+	local rels=() prefixes=() lists=() path name rel f prefix list i=0 skipped=0
+	for path in "$@"; do
+		[ -e "$path" ] || usage_error "not found: $path"
+		if [ -d "$path" ]; then
+			[ "$path" = "/" ] || path="${path%/}"
+			name="$(basename "$path")"
+			case "$name" in
+			. | .. | /) prefix="" ;;
+			*) prefix="$name/" ;;
+			esac
+			list="$TMP_DIR/list.$i"
+			i=$((i + 1))
+			: >"$list"
+			while IFS= read -r f; do
+				rel="${f#"$path"/}"
+				if ! has_extension "$(basename "$f")"; then
+					printf '%s: skipping %s (no file extension; the proxy serves only name.ext)\n' \
+						"$PROG" "$f" >&2
+					skipped=$((skipped + 1))
+					continue
+				fi
+				printf '%s\n' "$rel" >>"$list"
+				rels+=("$prefix$rel")
+			done < <(find "$path" -mindepth 1 -name '.*' -prune -o -type f -print | LC_ALL=C sort)
+			prefixes+=("$prefix")
+			lists+=("$list")
+		else
+			name="$(basename "$path")"
+			has_extension "$name" || usage_error "file name needs an extension: $path"
+			rels+=("$name")
+			prefixes+=("")
+			lists+=("")
+		fi
+	done
+	[ "${#rels[@]}" -gt 0 ] || usage_error "nothing to upload"
+
+	local dest="$REMOTE_ROOT/$context"
+	if [ "$append" -eq 0 ] &&
+		[ -n "$(rclone lsf --max-depth 1 "${RCLONE_FLAGS[@]}" "$dest" 2>/dev/null | head -n 1)" ]; then
+		die 4 "context '$context' already has files: pass --append to add to it, or pick a new context"
+	fi
+
+	local progress=()
+	show_progress && progress=(--progress --stats-one-line)
+	note "uploading ${#rels[@]} file(s) to '$context'"
+	i=0
+	for path in "$@"; do
+		list="${lists[$i]}"
+		prefix="${prefixes[$i]}"
+		i=$((i + 1))
+		if [ -d "$path" ]; then
+			[ -s "$list" ] || continue
+			[ "$path" = "/" ] || path="${path%/}"
+			rclone copy "${RCLONE_FLAGS[@]}" ${progress[@]+"${progress[@]}"} --transfers 8 \
+				--files-from-raw "$list" "$path" "$dest${prefix:+/${prefix%/}}" >&2 ||
+				die 1 "upload failed: $path"
+		else
+			rclone copyto "${RCLONE_FLAGS[@]}" ${progress[@]+"${progress[@]}"} \
+				"$path" "$dest/$(basename "$path")" >&2 || die 1 "upload failed: $path"
+		fi
+	done
+	[ "$skipped" -eq 0 ] || note "skipped $skipped file(s) without an extension"
+
+	emit_urls "$context" "$format" "$verify" "${rels[@]}"
+}
+
+cmd_ls() {
+	[ "${1:-}" != "-h" ] && [ "${1:-}" != "--help" ] || { usage; exit 0; }
+	[ $# -le 1 ] || usage_error "ls takes at most one context"
+	need rclone
+	if [ $# -eq 0 ]; then
+		rclone lsf --dirs-only "${RCLONE_FLAGS[@]}" "$REMOTE_ROOT" | sed 's#/$##'
+		return
+	fi
+	check_context "$1"
+	local rels=() rel
+	while IFS= read -r rel; do rels+=("$rel"); done < <(remote_files "$1")
+	[ "${#rels[@]}" -gt 0 ] || die 1 "context '$1' has no files"
+	emit_urls "$1" url 0 "${rels[@]}"
+}
+
+cmd_url() {
+	local format="url"
+	while [ $# -gt 0 ]; do
+		case "$1" in
+		-f | --format)
+			[ $# -ge 2 ] || usage_error "$1 needs a value"
+			format="$2"
+			shift
+			;;
+		--format=*) format="${1#*=}" ;;
+		-h | --help) usage; exit 0 ;;
+		--) shift; break ;;
+		-*) usage_error "unknown option '$1'" ;;
+		*) break ;;
+		esac
+		shift
+	done
+	[ $# -ge 1 ] || usage_error "url needs a context"
+	check_format "$format"
+	local context="$1" rels=() rel
+	shift
+	check_context "$context"
+	if [ $# -eq 0 ]; then
+		need rclone
+		while IFS= read -r rel; do rels+=("$rel"); done < <(remote_files "$context")
+		[ "${#rels[@]}" -gt 0 ] || die 1 "context '$context' has no files"
+	else
+		for rel in "$@"; do
+			check_rel_path "$rel"
+			rels+=("$rel")
+		done
+	fi
+	emit_urls "$context" "$format" 0 "${rels[@]}"
+}
+
+cmd_rm() {
+	local yes=0
+	while [ $# -gt 0 ]; do
+		case "$1" in
+		-y | --yes) yes=1 ;;
+		-h | --help) usage; exit 0 ;;
+		--) shift; break ;;
+		-*) usage_error "unknown option '$1'" ;;
+		*) break ;;
+		esac
+		shift
+	done
+	[ $# -ge 1 ] || usage_error "rm needs a context"
+	local context="$1" rel target
+	shift
+	# Allow cleanup of older context folders whose names cannot be used as subdomains.
+	local LC_ALL=C
+	[[ "$context" =~ ^[a-z0-9][a-z0-9._-]{0,79}$ ]] || usage_error "invalid stored context '$context'"
+	for rel in "$@"; do check_rel_path "$rel"; done
+	need rclone
+	if [ $# -eq 0 ]; then
+		target="the whole context '$context'"
+	else
+		target="$# file(s) from '$context'"
+	fi
+	if [ "$yes" -eq 0 ]; then
+		[ -t 0 ] || die 2 "refusing to delete $target without --yes"
+		local answer=""
+		printf 'Delete %s? [y/N] ' "$target" >&2
+		read -r answer || true
+		case "$answer" in
+		y | Y | yes | YES) ;;
+		*) die 1 "aborted" ;;
+		esac
+	fi
+	if [ $# -eq 0 ]; then
+		rclone purge "${RCLONE_FLAGS[@]}" "$REMOTE_ROOT/$context" || die 1 "delete failed: $context"
+	else
+		for rel in "$@"; do
+			rclone deletefile "${RCLONE_FLAGS[@]}" "$REMOTE_ROOT/$context/$rel" ||
+				die 1 "delete failed: $context/$rel"
+		done
+	fi
+	printf 'deleted %s; edge and proxy caches may keep serving copies for a while\n' "$target" >&2
+}
+
+cmd_pair() {
+	local height=760
+	while [ $# -gt 0 ]; do
+		case "$1" in
+		-H | --height)
+			[ $# -ge 2 ] || usage_error "$1 needs a value"
+			height="$2"
+			shift
+			;;
+		--height=*) height="${1#*=}" ;;
+		-h | --help) usage; exit 0 ;;
+		--) shift; break ;;
+		-*) usage_error "unknown option '$1'" ;;
+		*) break ;;
+		esac
+		shift
+	done
+	[ $# -eq 3 ] || usage_error "pair needs <before> <after> <out.jpg>"
+	printf '%s' "$height" | grep -Eq '^[1-9][0-9]{1,4}$' || usage_error "invalid height '$height'"
+	local before="$1" after="$2" out="$3" im file
+	[ -f "$before" ] || usage_error "not found: $before"
+	[ -f "$after" ] || usage_error "not found: $after"
+	if command -v magick >/dev/null 2>&1; then
+		im="magick"
+	elif command -v convert >/dev/null 2>&1; then
+		im="convert"
+	else
+		die 1 "ImageMagick (magick or convert) is required"
+	fi
+	mkdir -p "$(dirname "$out")"
+	local font=()
+	if command -v fc-match >/dev/null 2>&1; then
+		file="$(fc-match -f '%{file}' 'sans:bold' 2>/dev/null || true)"
+		[ -n "$file" ] && [ -r "$file" ] && font=(-font "$file")
+	fi
+	"$im" -background white \
+		'(' "$before" -resize "x${height}>" -gravity north -splice 0x48 -gravity northwest \
+		${font[@]+"${font[@]}"} -pointsize 26 -fill '#b03a2e' -annotate +8+8 Before ')' \
+		'(' "$after" -resize "x${height}>" -gravity north -splice 0x48 -gravity northwest \
+		${font[@]+"${font[@]}"} -pointsize 26 -fill '#1f7a4d' -annotate +8+8 After ')' \
+		+smush 16 -quality 84 "$out"
+	printf '%s\n' "$out"
+}
+
+cmd_config() {
+	printf 'url:    https://<context>.%s/<path>\n' "$PUBLIC_DOMAIN"
+	printf 'remote: %s\n' "$REMOTE_ROOT"
+	if command -v rclone >/dev/null 2>&1; then
+		if rclone listremotes 2>/dev/null | grep -qx "${REMOTE_ROOT%%:*}:"; then
+			printf 'rclone: remote %s: configured\n' "${REMOTE_ROOT%%:*}"
+		else
+			printf 'rclone: remote %s: missing\n' "${REMOTE_ROOT%%:*}"
+		fi
+	else
+		printf 'rclone: not installed\n'
+	fi
+}
+
+main() {
+	[ $# -gt 0 ] || { usage >&2; exit 2; }
+	local cmd="$1"
+	shift
+	case "$cmd" in
+	up | upload) cmd_up "$@" ;;
+	ls | list) cmd_ls "$@" ;;
+	url | urls) cmd_url "$@" ;;
+	rm | remove | delete) cmd_rm "$@" ;;
+	pair) cmd_pair "$@" ;;
+	config) cmd_config "$@" ;;
+	help | -h | --help) usage ;;
+	version | -V | --version) printf '%s %s\n' "$PROG" "$VERSION" ;;
+	*) usage_error "unknown command '$cmd'" ;;
+	esac
+}
+
+# Braces make bash parse this line before running it, so reinstalling the script while it runs
+# cannot feed the old process a half-read new file.
+{ main "$@"; exit; }
